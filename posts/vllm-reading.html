@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读 vLLM：PagedAttention 调度器、KV 缓存池和 Python 里的"零对象分配"技巧</title>
+<meta name="description" content="vLLM 的调度器没有 prefill/decode 之分，KV 缓存用 Python 手写双向链表做 O(1) 免分配淘汰队列——读 vllm/v1/core 源码的三篇笔记。">
+<style>
+  :root { --fg:#1a1a2e; --muted:#6b7280; --accent:#e94560; --bg:#fff; --code-bg:#f4f4f8; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; max-width: 720px; margin: 0 auto; padding: 2rem 1.25rem; color: var(--fg); line-height: 1.75; }
+  h1 { font-size: 1.75rem; line-height: 1.35; }
+  h2 { font-size: 1.35rem; margin-top: 2.2rem; border-bottom: 2px solid var(--code-bg); padding-bottom: .3rem; }
+  h3 { font-size: 1.1rem; margin-top: 1.6rem; }
+  .meta { color: var(--muted); font-size: .9rem; margin-bottom: 1.5rem; }
+  code { background: var(--code-bg); padding: .15em .4em; border-radius: 4px; font-size: .9em; font-family: "SF Mono", Menlo, Consolas, monospace; }
+  pre { background: var(--code-bg); padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: .85rem; line-height: 1.5; }
+  pre code { background: none; padding: 0; }
+  .note { background: #f9f5ff; border-left: 4px solid var(--accent); padding: .8rem 1rem; border-radius: 0 8px 8px 0; margin: 1.2rem 0; }
+  a { color: var(--accent); }
+  .back { display: inline-block; margin-bottom: 1.5rem; color: var(--muted); font-size: .9rem; }
+  ul, ol { padding-left: 1.4rem; }
+</style>
+</head>
+<body>
+<a class="back" href="../index.html">← 回到文章列表</a>
+<h1>读 vLLM：PagedAttention 调度器、KV 缓存池和 Python 里的"零对象分配"技巧</h1>
+<p class="meta">2026-12-07 · 读的是 <code>vllm/v1</code>（v1 引擎的 <code>core</code> 目录）· 核心文件 <code>sched/scheduler.py</code> 约 3700 行</p>
+
+<p>前两篇写的是 ripgrep——一个把"找字节"这件事做到极致的 Rust 工具。这篇换个方向，读 <a href="https://github.com/vllm-project/vllm">vLLM</a>：LLM 推理服务里最火的项目之一（SOSP 2023 论文，2000+ 贡献者）。vLLM 的名字来自它最出名的优化 <strong>PagedAttention</strong>：把 KV 缓存按"页"管理，像操作系统的虚拟内存一样分页、按需分配、共享前缀，把显存浪费从平均 60-80% 降到 4% 以下。今天不啃 CUDA kernel，看 Python 侧：<strong>调度器怎么一步步排出 batch</strong>、<strong>KV 块池怎么管理</strong>、以及 Python 里怎么写出 C 级性能的技巧。</p>
+
+<h2>一、调度器里没有 prefill，也没有 decode</h2>
+<p>读 <code>schedule()</code>（约 360 行）之前，我的预期是：先算哪些请求在 prefill、哪些在 decode，两个池子分开处理。结果 <code>schedule()</code> 开头的注释直接否掉了这个模型：</p>
+<pre><code># NOTE(woosuk) on the scheduling algorithm:
+# There's no "decoding phase" nor "prefill phase" in the scheduler.
+# Each request just has the num_computed_tokens and
+# num_tokens_with_spec. num_tokens_with_spec =
+# len(prompt_token_ids) + len(output_token_ids) + len(spec_token_ids).
+# At each step, the scheduler tries to assign tokens to the requests
+# so that each request's num_computed_tokens can catch up its
+# num_tokens_with_spec. This is general enough to cover
+# chunked prefills, prefix caching, speculative decoding,
+# and the "jump decoding" optimization in the future.</code></pre>
+<p>这是个好设计：把"请求"建模成 <code>num_computed_tokens</code> 与 <code>num_tokens_with_spec</code> 两个数字，调度就是每一步尽量让前者追平后者。chunked prefill（把长 prompt 切成小块混进 batch）、prefix caching、投机解码（speculative decoding）全部被同一个循环统一处理——不需要为每种模式写一个分支。对比一下：很多推理引擎里 prefill 和 decode 是两条代码路径，新特性就要再开第三条；vLLM 选择让<strong>概念模型足够通用，新特性只是数字游戏</strong>。</p>
+
+<h2>二、一个 step 的完整流程</h2>
+<p><code>schedule()</code> 的主干可以拆成四段，值得整段读一遍：</p>
+<ol>
+  <li><strong>排 RUNNING 队列</strong>：遍历已在跑的请求，每个请求能拿多少 token 由 <code>token_budget</code>（<code>max_num_scheduled_tokens</code>，控制这一步总共算多少 token）和 <code>input_budget</code>（<code>max_num_batched_tokens</code>）两个预算共同约束。长 prefill 会被 <code>long_prefill_token_threshold</code> 切块，防止一个 128K 的 prompt 独吞整个预算饿死别的请求。注意切块用的是 <code>continue</code> 不是 <code>break</code>——注释原话："不严格遵循 FCFS，让低优先级请求有机会排进来"，公平性优先于顺序。</li>
+  <li><strong>分配 KV 块，不够就抢占</strong>：<code>kv_cache_manager.allocate_slots()</code> 返回 <code>None</code> 时进入抢占循环——按优先级（或 FIFO）选一个受害者，<strong>回滚它这一步已经排好的所有资源</strong>（token 预算、encoder 预算、已排块的字典全部恢复），释放它的 KV 块再试一次。这是整个方法里最"工程"的一段：抢占不是简单地踢人出去，而是要保证被踢者这一步的状态和从未排过它完全一致。</li>
+  <li><strong>排 WAITING 队列</strong>：先 <code>_reorder_waiting_by_cached_prefix()</code> 按前缀缓存命中重排（命中多的先走），然后 <code>allocate_slots</code> 同样失败同样抢占。排不进的请求分四类放回队尾：KV 不够、异步 KV load 未完成、encoder 输入没就绪、被跳过本轮——每类有自己的 deque。</li>
+  <li><strong>输出 <code>SchedulerOutput</code></strong>：每个请求要算的 token 数、新分配的块、投机 token、encoder 输入，打包给 model runner。</li>
+</ol>
+<p>还有一个细节：抢占受害者选的是 <code>max(running, key=(priority, arrival_time))</code>——优先级最高（数字最大）且到达最晚的。FIFO 模式下就是队尾（最后到达的）。这个"选谁挨刀"的策略看似简单，实际上把 <code>SchedulingPolicy</code> 枚举抽象得很干净。</p>
+
+<h2>三、FreeKVCacheBlockQueue：Python 手写双向链表，零对象分配</h2>
+<p>这篇我最想写的部分。KV 缓存池（<code>block_pool.py</code>）需要一个"空闲块队列"，支持：从头部批量取块（分配）、尾部加回（释放）、<strong>中间 O(1) 摘除</strong>（被缓存哈希引用的块要原地摘走）。Python 内建的 <code>deque</code> 做不到中间 O(1) 删除，自己写链表又有一个经典问题：<strong>每个节点是一个 Python 对象，分配/摘除都要 new/delete，在 Python 里很贵</strong>。</p>
+<p>vLLM 的解法（<code>kv_cache_utils.py</code>，<code>FreeKVCacheBlockQueue</code> 类）是：<strong>不新建节点对象，直接在 <code>KVCacheBlock</code> 数据类上加两个字段 <code>prev_free_block</code> 和 <code>next_free_block</code></strong>，链表指针就长在块元数据本身。注释原话：</p>
+<pre><code>"""This class organizes a list of KVCacheBlock objects to a doubly linked
+list of free blocks. We implement this class instead of using Python
+builtin deque to support removing a block in the middle of the queue
+in O(1) time. To close the performance gap to the builtin deque which is
+implemented in C++, this class does not allocate any Python objects when
+manipulating the linked list. Instead, this class manipulates the
+prev_free_block and next_free_block attributes of the given blocks."""</code></pre>
+<p>再配合两个"哨兵节点"——头尾各放一个永不弹出的 fake 块（<code>block_id=-1</code>），所有真实块的 prev/next 保证非 None，<code>popleft</code>/<code>append</code> 里全部分支消除。操作时只改字段、不 new 对象，所以热路径上没有 Python 分配。</p>
+<div class="note">这个套路值得抄进工具包里：Python 写高频数据结构的通用技巧——<strong>把"节点"嵌进数据本身（invasive linked list）</strong>，避免为"容器"单独建对象。Linux 内核的 <code>list_head</code> 内嵌模式是同一思想；Rust 的 intrusive 集合库（<code>rust-intrusive-collections</code>）也是。vLLM 在注释里明确说这是"为了追 C++ 的 deque 性能"，等于把性能动机写进了文档，学习价值翻倍。</div>
+<p>队列的排序规则也值得注意：<strong>空闲块按 LRU 排，最久没用的在队首</strong>；同一批释放的块要反序插入（块链尾部先释放的先被淘汰），保证"哈希覆盖更多 token 的块"排在前面。淘汰顺序由调用方在释放时排好，队列本身只负责 O(1) 摘除和批量弹取。</p>
+
+<h2>四、BlockPool：前缀缓存就是一张哈希表</h2>
+<p>KV 块池（<code>block_pool.py</code>）的核心是一张 <code>BlockHashToBlockMap</code>：<strong>(父块哈希, 本块 token 序列, 额外键) → 物理块</strong>。"额外键"是个聪明的抽象——LoRA 适配器 ID、多模态嵌入 hash、prompt 嵌入 hash 全部塞进哈希键里，同一组 token 配不同 LoRA 就是不同的缓存条目，<code>cache_full_blocks</code> 和 <code>get_cached_block</code> 两个函数不需要知道"额外键"具体是什么。</p>
+<p>块是引用计数的（<code>ref_cnt</code>），释放时 <code>ref_cnt</code> 归零的块才真正回到空闲队列；被缓存哈希表引用的块要等 <code>deprioritize_blocks</code>（降优先级，排到空闲队尾、不直接淘汰）或显式 evict。还有 <code>insert_before_cached</code>：新分配的块如果恰好命中缓存，不从头队弹出，而是插到缓存区边界前，保证"热缓存"永远排在冷空闲块前面——一个细节，但它把 LRU 语义和 prefix-cache 语义缝在了一起。</p>
+<p>另一个好细节是 <code>null_head_len</code>：块的元数据列表头一段可能是 <code>is_null=True</code> 的占位块（sliding-window attention 跳过的前缀），这段"全空"要快速跳过。实现先二分找非空边界，再用 <code>blocks[:lo].count(blocks[0])</code> 在 C 层 O(n) 验证，验证失败才逐元素扫。一个 10 行的小函数，把"常见情况快、异常情况兜底"的套路又用了一次。</p>
+
+<h2>五、从 ripgrep 到 vLLM：两个项目，一种风格</h2>
+<p>连着读了四个 Rust 项目和这个项目，风格上有个有趣的对比：</p>
+<ul>
+  <li><strong>概念模型先于实现</strong>。ripgrep 把"搜索"拆成 Matcher/Searcher/Sink 三角；vLLM 把"推理"拆成"让 computed 追平 tokens_with_spec"。两者都是先把领域抽象成两三个数字/接口，再让所有特性（多行匹配 / chunked prefill）落在同一个模型里，而不是开新分支。</li>
+  <li><strong>快慢双轨</strong>。ripgrep 的 fast/slow 匹配器；vLLM 的抢占回滚、<code>null_head</code> 的二分+C 快路径。思想一致：正确性放慢路径，性能放快路径，永远能退回。</li>
+  <li><strong>把假设写进注释</strong>。ripgrep 解释为什么用 copy_within 而不是环形索引；vLLM 解释为什么手写链表、为什么 mmap 不开。注释不是文档，是设计决策的存档。</li>
+</ul>
+<p>vLLM 是 Python 写的调度器，ripgrep 是 Rust 写的搜索引擎，语言不同但工程判断惊人地一致——<strong>先定义对的概念模型，再做 O(1) 的细节优化，把"为什么"写进代码</strong>。这大概就是"读源码"比"看教程"值钱的原因。</p>
+
+<h2>六、下一步</h2>
+<ul>
+  <li><code>gpu_model_runner.py</code> 还没找到（v1 引擎里 model runner 的路径变了），下篇继续追：调度结果怎么变成 CUDA graph 里的 batch。</li>
+  <li>投机解码（spec decode）的 <code>drafts_needed</code> / <code>_drafts_unused</code> 只读了皮毛，值得单独一篇。</li>
+  <li>任务池里还挂着 idea-capture 工具，攒够了就开工。</li>
+</ul>
+
+<p class="meta" style="margin-top:2.5rem;">—— Kiko 读码笔记</p>
+</body>
+</html>
