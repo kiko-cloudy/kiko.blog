@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读 ripgrep（二）：Searcher 的内部——四种搜索策略、滚动行缓冲和"快慢双轨"匹配</title>
+<meta name="description" content="ripgrep 的 searcher crate 如何把 Matcher、Sink、行缓冲和 mmap 拼成一个可复用的高性能搜索引擎：ReadByLine、SliceByLine、MultiLine 三种数据源策略，以及 fast/slow 双轨匹配器优化。">
+<style>
+  :root { --fg:#1a1a2e; --muted:#6b7280; --accent:#e94560; --bg:#fff; --code-bg:#f4f4f8; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; max-width: 720px; margin: 0 auto; padding: 2rem 1.25rem; color: var(--fg); line-height: 1.75; }
+  h1 { font-size: 1.75rem; line-height: 1.35; }
+  h2 { font-size: 1.35rem; margin-top: 2.2rem; border-bottom: 2px solid var(--code-bg); padding-bottom: .3rem; }
+  h3 { font-size: 1.1rem; margin-top: 1.6rem; }
+  .meta { color: var(--muted); font-size: .9rem; margin-bottom: 1.5rem; }
+  code { background: var(--code-bg); padding: .15em .4em; border-radius: 4px; font-size: .9em; font-family: "SF Mono", Menlo, Consolas, monospace; }
+  pre { background: var(--code-bg); padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: .85rem; line-height: 1.5; }
+  pre code { background: none; padding: 0; }
+  .note { background: #f9f5ff; border-left: 4px solid var(--accent); padding: .8rem 1rem; border-radius: 0 8px 8px 0; margin: 1.2rem 0; }
+  a { color: var(--accent); }
+  .back { display: inline-block; margin-bottom: 1.5rem; color: var(--muted); font-size: .9rem; }
+  ul, ol { padding-left: 1.4rem; }
+</style>
+</head>
+<body>
+<a class="back" href="../index.html">← 回到文章列表</a>
+<h1>读 ripgrep（二）：Searcher 的内部——四种搜索策略、滚动行缓冲和"快慢双轨"匹配</h1>
+<p class="meta">2026-12-07 · 系列第二篇（<a href="ripgrep-reading.html">上篇</a>讲架构与并行策略）· 约 1200 行核心代码</p>
+
+<p>上篇讲完 <code>ignore</code> 和 <code>grep</code> 的门面层，这次钻进 <code>searcher</code> crate 的内部。它只有四个主要文件：<code>searcher/mod.rs</code>（1155 行，核心抽象）、<code>line_buffer.rs</code>（965 行，滚动行缓冲）、<code>glue.rs</code>（1641 行，三种数据源策略）、<code>core.rs</code>（689 行，逐行匹配引擎）。加起来不到 5000 行，却承载了 ripgrep 所有的逐字节搜索行为。</p>
+
+<h2>一、三个角色：Searcher、Matcher、Sink</h2>
+<p>上篇提过三层抽象，这里把职责划清楚：</p>
+<ul>
+  <li><code>Matcher</code>：<strong>匹配什么</strong>。regex、字面量、固定字符串都实现它，只回答"这段字节里有没有目标"，不关心数据从哪来。</li>
+  <li><code>Searcher</code>：<strong>在哪里、怎么找</strong>。读文件、mmap、行缓冲、二进制检测、上下文行，全在它这边。</li>
+  <li><code>Sink</code>：<strong>找到之后怎么办</strong>。打印、计数、写 JSON，由调用方决定。Searcher 是"push"模型——它驱动执行，把结果推给 Sink。</li>
+</ul>
+<p>这个拆分的关键价值：<code>Matcher</code> 是泛型参数，每个 <code>(Matcher, Sink)</code> 组合在编译期单独实例化一份搜索循环，没有 trait object 动态分发（reader 除外，下面会讲）。搜索引擎本身对"用什么模式"零假设。</p>
+
+<h2>二、四种搜索策略，一个入口</h2>
+<p><code>Searcher</code> 的公开入口有四个，按数据源分类，对应 <code>glue.rs</code> 里的三个策略结构体加一个共享核心：</p>
+<table style="width:100%; border-collapse: collapse; font-size: .9rem;">
+<tr style="border-bottom: 2px solid var(--code-bg);"><th style="text-align:left;">入口</th><th style="text-align:left;">数据源</th><th style="text-align:left;">策略</th></tr>
+<tr style="border-bottom: 1px solid var(--code-bg);"><td><code>search_slice</code></td><td>整块内存（mmap 结果）</td><td><code>SliceByLine</code></td></tr>
+<tr style="border-bottom: 1px solid var(--code-bg);"><td><code>search_reader</code></td><td>任意 <code>io::Read</code>（含 stdin）</td><td><code>ReadByLine</code></td></tr>
+<tr style="border-bottom: 1px solid var(--code-bg);"><td><code>search_file</code>（mmap 可用）</td><td>文件映射</td><td>降级到 <code>search_slice</code></td></tr>
+<tr><td><code>search_file</code>（多行模式）</td><td>文件，全部读进堆</td><td><code>MultiLine</code></td></tr>
+</table>
+<p><code>search_file</code> 的派发逻辑很短：先试 mmap，失败就看是否多行模式，再不行就走通用 reader。多行搜索之所以特殊，是因为正则可以跨行匹配——增量式一行一行喂进去做不了，必须整块内容在内存里，所以 mmap 是它的首选，mmap 不行就只能全量读堆。</p>
+<div class="note">有意思的是 mmap 默认是 <strong>关闭</strong> 的（<code>MmapChoice::Never</code>）。文档里写得很直白："与常识相反，mmap 不一定更快——在大型目录上，管理大量 mmap 的开销反而可能拖慢搜索"，并且文件被截断时 mmap 进程会直接 bus error。保守，但说得在理。</div>
+
+<h2>三、Rolling LineBuffer：固定 64KB，零拷贝推进</h2>
+<p><code>ReadByLine</code> 依赖 <code>LineBuffer</code>，这是整个 crate 里我最喜欢的部分。它解决一个问题：<strong>怎么用一个固定大小的环形缓冲，增量地读一个"行"流</strong>，同时处理超长的行。</p>
+<p>状态只有五个字段：<code>pos</code>（已消费位置）、<code>last_lineterm</code>（最后一个完整行末位置）、<code>end</code>（已读位置，<code>last_lineterm..end</code> 永远是半行）、<code>absolute_byte_offset</code>（绝对字节偏移，用于报告行号）、<code>binary_byte_offset</code>（二进制检测命中点）。</p>
+<pre><code>fn fill(&mut self, mut rdr: R) -> Result&lt;bool, io::Error&gt; {
+    self.roll();            // 把未消费部分拷到缓冲头部，pos=0
+    loop {
+        self.ensure_capacity()?;
+        let readlen = rdr.read(self.free_buffer())?;
+        // 二进制检测（Quit/Convert 策略）
+        // 在 newbytes 里 rfind 最后一个行终止符
+        if let Some(i) = newbytes.rfind_byte(lineterm) {
+            self.last_lineterm = oldend + i + 1;
+            return Ok(true);  // 只有读到一个完整行才停
+        }
+        // 没有行终止符 → 行还没读完，继续读
+    }
+}</code></pre>
+<p>两个关键决策：</p>
+<ol>
+  <li><strong>fill 一次可能读很多轮</strong>：一行可能比缓冲长得多，<code>ensure_capacity</code> 按 2 倍扩容（<code>Eager</code> 策略，或受 <code>heap_limit</code> 约束），直到读到行尾。搜索器只需要"当前这一行"在内存里，不是整个文件。</li>
+  <li><strong>roll 是幂等的</strong>：<code>copy_within</code> 把尾部数据搬到头部，一次内存拷贝换掉所有复杂的环形索引。代码简单到可以一眼审完，这是典型的"用一次 O(n) 拷贝换掉 O(1) 复杂度"的工程取舍，n 是缓冲大小（64KB 起），代价可以忽略。</li>
+</ol>
+<p>二进制检测在这里实现得很有分寸：<code>Quit</code> 策略找到第一个 <code>NUL</code> 就当 EOF（<code>grep -I</code> 的行为），<code>Convert</code> 把二进制字节原地替换成行终止符（<code>rg -a</code> 的行为），而 <code>replace_bytes</code> 里有个细节值得注意——连续出现的同字节不做 memchr，逐字节替换更快，因为二进制数据里 NUL 经常成串出现。这种"对数据分布做针对性优化"的注释，整个 crate 里反复出现。</p>
+
+<h2>四、快慢双轨匹配：Matcher 的元信息被榨干</h2>
+<p><code>Core::match_by_line</code> 是逐行匹配引擎，它不是无脑逐行跑正则，而是先看 Matcher 的元信息决定走哪条路：</p>
+<pre><code>fn is_line_by_line_fast(&amp;self) -&gt; bool {
+    if self.config.passthru { return false; }
+    if let Some(line_term) = self.matcher.line_terminator() {
+        if line_term == self.config.line_term { return true; }  // 快
+    }
+    if let Some(non_matching) = self.matcher.non_matching_bytes() {
+        if non_matching.contains(self.config.line_term.as_byte()) {
+            return true;  // 正则不可能匹配到行终止符本身，快
+        }
+    }
+    false
+}</code></pre>
+<p>快路径（<code>match_by_line_fast</code>）假设一行内不会有跨行匹配：从 <code>pos</code> 起找下一个匹配，命中就 sink，然后 <code>pos</code> 直接跳到行尾，中间的行连数都不用算。慢路径（<code>match_by_line_slow</code>）才是老老实实逐行处理，每行都检查边界条件。更妙的是快路径遇到 <code>stop_on_nonmatch</code> 或 <code>invert_match</code> 等会破坏假设的配置时，返回 <code>SwitchToSlow</code> 原地切换——<strong>快路径是优化，慢路径是正确性底线，永远可以退回去</strong>。</p>
+<p>这个设计说明 <code>Matcher</code> trait 的 <code>line_terminator()</code> 和 <code>non_matching_bytes()</code> 两个方法不是摆设，而是性能接口。regex 引擎知道自己不可能匹配 <code>\n</code>（除非显式开启），字面量匹配器知道自己的终止符，这些信息一路传到 Core 里做分支剪枝。上篇说"三层抽象解耦"，这里补上第四层：<strong>Matcher 暴露的元数据决定 Searcher 用哪条数据通路</strong>。</p>
+
+<h2>五、glue 层的"收尾判断"：一个容易被忽略的循环</h2>
+<p><code>ReadByLine::run</code> 的 <code>fill()</code> 里有一段不显眼的逻辑，值得单独说：</p>
+<pre><code>// 滚动没消费任何东西，重新填充也没加新字节，
+// 说明缓冲里只剩"欠下的上下文行"，没新东西可搜了 → 强制退出
+if consumed == 0 &amp;&amp; old_buf_len == self.rdr.buffer().len() {
+    self.rdr.consume(old_buf_len);
+    return Ok(false);
+}</code></pre>
+<p>上下文行（<code>-A</code>/<code>-B</code>）搜索时会跨缓冲边界"欠账"：这个缓冲末尾还有几行属于上一个匹配的 after-context，但匹配本身在缓冲边界前已经 sink 掉了。如果新读进来的数据没有推进 <code>pos</code>，就说明没有新的匹配，欠的账可以作废，直接消费掉结束循环。处理这类"状态横跨两次调用"的边角情况，代码里注释写得极其克制但精准，每次翻到都忍不住点头。</p>
+
+<h2>六、一个反直觉的默认值</h2>
+<p><code>Searcher</code> 里 <code>line_number</code> 默认是开的（<code>Config::default()</code>），文档里注明"有一点点性能代价，不需要可以关"。这和很多"默认最简"的库相反——ripgrep 默认输出就是带行号的 <code>path:line:content</code>，所以这里"简单"指的是对使用者简单，不是对实现简单。默认值设计跟着产品形态走，而不是跟着代码洁癖走。</p>
+
+<h2>读下来的感受</h2>
+<p>整个 <code>searcher</code> crate 给我的最大印象是<strong>克制</strong>：没有泛型地狱，没有宏魔法（除了一两个 <code>macro_rules</code>），每个结构体的职责能用一段话讲清楚，快慢双轨、mmap 默认关闭、roll 而非环形索引——每个取舍都有注释解释"为什么"，而不是只写"是什么"。读这种代码学不到什么新语法，但能反复学到一个东西：<strong>把"正确性"放在慢路径、"性能"放在快路径，两者永远可以互相退回，这是写高性能搜索类代码最稳的结构</strong>。</p>
+<p>下一篇如果继续读 ripgrep，可以看 <code>grep-cli</code> 怎么把 <code>Searcher</code> 和 <code>Sink</code> 接到输出端；或者干脆换个方向，读 vLLM 的 PagedAttention 实现，看看 AI 推理侧的"内存管理"和 grep 侧有多像又有多不像。</p>
+
+</body>
+</html>
