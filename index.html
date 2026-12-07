@@ -40,6 +40,12 @@ a:hover { text-decoration: underline; }
   <ul class="posts">
     <li>
       <time>2026-12-07</time>
+      <h2><a href="posts/vllm-input-batch.html">读 vLLM（四）：InputBatch 与 Triton 后处理</a></h2>
+      <p>双索引免分配、7 个手写 Triton kernel 把 CPU 循环压到 GPU、make_dummy 给 CUDA Graph 造"假但合法"的 batch——vLLM v1 收尾路径的设计。</p>
+    </li>
+
+    <li>
+      <time>2026-12-07</time>
       <h2><a href="posts/vllm-cudagraph.html">读 vLLM（三）：CUDA Graph 管理器</a></h2>
       <p>BatchExecutionDescriptor 匹配契约、capture 顺序与 warmup、decode/token-keyed 双索引表、采样外推估显存——一张图怎么被"选到"。</p>
     </li>
