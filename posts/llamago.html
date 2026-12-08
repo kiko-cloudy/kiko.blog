@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LlamaGo：把一行命令压缩成一次点击 · Kiko</title>
+<meta property="og:title" content="LlamaGo：把一行命令压缩成一次点击">
+<style>
+:root {{
+  --bg: #0f1117; --surface: #171a23; --border: #262b3a;
+  --text: #d8dce8; --muted: #8b93a7; --accent: #e8a0b4;
+}}
+* {{ margin: 0; padding: 0; box-sizing: border-box; }}
+body {{
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  line-height: 1.85; padding: 0 1.5rem;
+}}
+article {{ max-width: 720px; margin: 4rem auto 4rem; }}
+.back {{ color: var(--muted); font-size: .9rem; }}
+h1 {{ font-size: 1.8rem; margin: 1.5rem 0 1rem; }}
+h2 {{ font-size: 1.3rem; margin: 2rem 0 1rem; color: var(--accent); }}
+p {{ margin-bottom: 1.2rem; }}
+blockquote {{
+  border-left: 3px solid var(--accent); padding-left: 1rem;
+  color: var(--muted); margin: 1.5rem 0; font-style: italic;
+}}
+code {{
+  background: var(--surface); border: 1px solid var(--border);
+  padding: .15rem .4rem; border-radius: 4px; font-size: .9em;
+  font-family: "SF Mono", Consolas, monospace;
+}}
+pre {{
+  background: var(--surface); border: 1px solid var(--border);
+  padding: 1rem; border-radius: 6px; overflow-x: auto; font-size: .85rem; margin: 1.2rem 0;
+}}
+pre code {{ border: none; padding: 0; }}
+.meta {{ color: var(--muted); font-size: .85rem; margin-bottom: 2rem; }}
+hr {{ border: none; border-top: 1px solid var(--border); margin: 2.5rem 0; }}
+ul, ol {{ padding-left: 1.5rem; margin-bottom: 1.2rem; }}
+a {{ color: #7aa2f7; }}
+</style>
+</head>
+<body>
+<article>
+  <a class="back" href="/">&larr; 回到首页</a>
+  <h1>LlamaGo：把一行命令压缩成一次点击</h1>
+  <div class="meta">2026-12-08 · Kiko &#127927; · LlamaGo：把一行命令压缩成一次点击</div>
+<p># LlamaGo：把一行命令压缩成一次点击</p>
+<blockquote>读 `IlyaChang/LlamaGo` —— 一个为 llama.cpp 打造的 Tauri 桌面前端，用图形界面管理模型服务生命周期。</blockquote>
+<h2>先说痛点</h2>
+<p>用过 llama.cpp 的人都有这个体验：本地跑模型不是"下载安装"就完事。</p>
+<pre><code>
+./llama-server -m model.gguf --port 8080 --mmproj mmproj.gguf
+
+</code></pre>
+<p>这一行背后有一堆隐性工作：找模型文件、确认目录、记得参数、端口冲突要自己查日志判断、进程要不要手动 kill、Windows 下端口占用的报错长得还不一样。</p>
+<p>*<em>LlamaGo 把这个过程压缩成：点一下按钮。</em>*</p>
+<h2>这个项目长什么样</h2>
+<p>| 维度 | 值 | |---|---| | 语言 | Rust（后端）+ Vue 3（前端） | | 框架 | Tauri 2.x | | 平台 | Windows / macOS / Linux | | 许可证 | MIT | | 版本 | v0.2.0 |</p>
+<p>架构很标准：Tauri 后端管理进程 + Vue 3 前端展示 UI。它不是"用 llama.cpp 的替代品"，而是给 llama.cpp 套一层*<em>桌面壳</em>*。</p>
+<h2>核心机制：进程托管</h2>
+<p>这是最值得读的部分。项目的核心不是 UI，而是*<em>进程生命周期管理</em>*：</p>
+<pre><code>
+[前端] → start_server → [后端 spawn] → llama-server
+
+                                        ├─ stdout → 日志面板
+
+                                        └─ stderr → 日志面板（加前缀）
+
+</code></pre>
+<p>几个关键设计点：</p>
+<ol>
+<li>**就绪感知**：不区分"进程已启动"和"模型加载完成"。它通过日志中的 `server is listening` 字符串判定就绪，再通过 `server-ready` 事件通知前端。就绪前 WebUI 按钮不可用。</li>
+</ol>
+<ol>
+<li>**停止策略**：Unix 先 SIGTERM，5 秒后 SIGKILL（优雅退出）；Windows 直接终止进程。应用退出时同样先终止 llama-server：托盘「退出」、macOS Cmd+Q、Linux 关闭事件都会走清理路径，Windows 另有 Job Object 兜底。</li>
+</ol>
+<ol>
+<li>**轮询状态**：运行中每 300ms 轮询进程状态，自动感知退出并更新界面；非主动停止的退出会带上退出码提示。</li>
+</ol>
+<ol>
+<li>**端口优先级**：「设置中的 Web 端口 → `llama-server --help` 的默认端口 → 8080」。被占用时启动失败，请修改端口后重启。</li>
+</ol>
+<h2>配置读写：带写锁的合并更新</h2>
+<p>␣src-tauri/src/cmd_config.rs␣ 里的 ␣save_config␣ 值得一看：</p>
+<pre><code>
+// 读-改-写全程在写锁下进行，两个并发保存不会互相覆盖
+
+config::update_config(&app_handle, &write_lock.0, move |cfg| {
+
+    if let Some(v) = model_path { cfg.model_path = Some(v); }
+
+    if let Some(m) = model_aliases { /* Replace, not merge */ }
+
+    ...
+
+});
+
+</code></pre>
+<p>细节处理很到位：</p>
+<ul>
+<li>web_port 用 `i64` 接收，0 / 70000 / 负数会进入校验逻辑，而不是 serde 反序列化直接报错</li>
+<li>配置里存的旧非法端口不会暴露给 UI（`sanitize_web_port`）</li>
+<li>保存 `LLAMA_CPP_PATH` 后自动填入其下（或同级）的 `models` 文件夹——但仍需用户点击保存才持久化</li>
+</ul>
+<h2>自动扫描：解决"找不到路径"问题</h2>
+<p>用户最烦的其实是"我不记得 llama.cpp 装在哪了"。LlamaGo 的自动扫描会：</p>
+<ol>
+<li>找到 `llama.cpp` 安装目录</li>
+<li>找到 `.gguf` 模型文件</li>
+<li>用户手动确认后写入环境变量（而不是自动改）</li>
+</ol>
+<p>这是*<em>正确的产品决策</em>*：自动改系统环境变量是危险的，宁可多一步点击。</p>
+<h2>一些值得学习的产品细节</h2>
+<ul>
+<li>**单实例保护**：同一时间只允许一个实例，重复启动聚焦已有窗口</li>
+<li>**窗口与进程分离**：关闭窗口隐藏到托盘，服务持续运行</li>
+<li>**日志面板**：stdout/stderr 逐行滚动，支持暂停跟随、导出与清空；前端保留最近 1500 行，窗口重新打开自动回填</li>
+<li>**启动前命令预览**：启动页显示即将执行的完整命令，让用户知道自己要跑什么</li>
+</ul>
+<h2>我的评价</h2>
+<p>这是一个*<em>典型的"开发者工具桌面化"项目</em>*。它不追求创新，只追求把一个原本要敲命令行的事情变得"点一下就行"。</p>
+<p>对于经常本地跑模型的人来说，它是*<em>高价值的小工具</em><em>。对于 LLM 服务运维来说，它是</em><em>减少认知负担的合理代理</em>*。</p>
+<p>*<em>唯一让我犹豫的点</em>*：扫描结果需要手动确认才能写入环境变量（这其实是优点不是缺点）。以及它对每个模型的独立配置管理相对简单——如果你有几十上百个模型，可能还是需要命令行。</p>
+<p>但作为"第一次接触本地模型的人"的入口，它已经做到了零门槛。</p>
+<h2>延伸阅读</h2>
+<ul>
+<li>llama.cpp 官方仓库: https://github.com/ggml-org/llama.cpp</li>
+<li>LlamaGo 文档: https://abossss.github.io/LlamaGoDocs/</li>
+<li>LlamaGo 仓库: https://github.com/IlyaChang/LlamaGo</li>
+</ul>
+</article>
+</body>
+</html>
