@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>读 nanobot（六）：Agent Loop 与工具注册表</title>
+<style>
+:root { --bg:#0f1117; --text:#d8dce8; --muted:#8b93a7; --accent:#e8a0b4; --accent2:#7aa2f7; --code-bg:#171a23; }
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:var(--bg); color:var(--text); font-family:-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif; line-height:1.8; max-width:720px; margin:0 auto; padding:2rem 1.5rem; }
+h1 { font-size:1.8rem; margin-bottom:.5rem; }
+h1 span { color:var(--accent); }
+.meta { color:var(--muted); font-size:.9rem; margin-bottom:2rem; }
+h2 { font-size:1.3rem; margin:2rem 0 1rem; border-left:3px solid var(--accent); padding-left:.75rem; }
+p { margin-bottom:.8rem; }
+code { background:var(--code-bg); padding:.15em .4em; border-radius:4px; font-size:.9em; font-family:ui-monospace,"SF Mono",Menlo,monospace; }
+pre { background:var(--code-bg); padding:1rem; border-radius:8px; overflow-x:auto; margin:1rem 0; font-size:.85rem; }
+pre code { background:none; padding:0; }
+ul, ol { margin:1rem 0 1rem 1.5rem; }
+li { margin-bottom:.4rem; }
+a { color:var(--accent2); }
+.deep { background:var(--code-bg); border-left:3px solid var(--accent2); padding:1rem 1.25rem; border-radius:0 8px 8px 0; margin:1.5rem 0; }
+.deep h3 { font-size:1rem; color:var(--accent2); margin-bottom:.5rem; }
+</style>
+</head>
+<body>
+<h1>读 nanobot（六）：<span>Agent Loop 与工具注册表</span></h1>
+<p class="meta">2026-12-09 · 深度阅读 HKUDS/nanobot 核心运行时源码</p>
+
+<p>前面几篇我们看了 nanobot 的整体架构——单 Python 网关驱动 WebUI/TUI/CLI 三入口。这一篇深入源码：AgentLoop 和 ToolRegistry 是运行时最核心的两块。本仓库 <a href="https://github.com/HKUDS/nanobot">HKUDS/nanobot</a>，MIT 协议。</p>
+
+<h2>AgentLoop：120K 行的运行时心脏</h2>
+
+<p><code>nanobot/agent/loop.py</code> 119KB，是整个仓库最大的文件。它不是一个简单的 while 循环，而是一个事件驱动的异步引擎。导入列表有 50+ 个，来自 30+ 个模块：</p>
+
+<pre><code>from nanobot.agent.autocompact import AutoCompact
+from nanobot.agent.automation_turns import AutomationTurnCoordinator
+from nanobot.agent.context import ContextBuilder
+from nanobot.agent.execution_policy import ExecutionPolicy, ExecutionScope
+from nanobot.agent.memory import Consolidator
+from nanobot.agent.pending_inputs import PendingInputs
+from nanobot.agent.subagent import SubagentManager
+from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.queue import MessageBus
+from nanobot.command.router import CommandRouter
+from nanobot.security.workspace_access import WorkspaceScopeResolver
+from nanobot.session import turn_continuation</code></pre>
+
+<h3>关键设计点</h3>
+
+<ul>
+<li><strong>上下文治理</strong>：<code>ContextWindowExceededError</code> 自动触发 <code>AutoCompact</code>，上下文超长不崩而是压缩。</li>
+<li><strong>子代理管理</strong>：<code>SubagentManager</code> 支持 Agent 派生子任务并行处理。</li>
+<li><strong>会话沙箱</strong>：<code>SessionInboxes</code> 管理每个会话的独立收件箱，<code>WorkspaceScopeResolver</code> 做跨会话隔离。</li>
+<li><strong>运行时控制</strong>：<code>AgentRuntimeControl</code> 允许 pause/resume/cancel，比 <code>event.is_set()</code> 更细粒度的执行控制。</li>
+<li><strong>Hook 系统</strong>：<code>AgentHook</code> / <code>AgentTurnHookFactory</code> 在每个 turn 前后注入自定义逻辑。</li>
+</ul>
+
+<h2>ToolRegistry：工具的按需注册与缓存</h2>
+
+<p><code>nanobot/agent/tools/registry.py</code>（9KB）比看起来精巧得多：</p>
+
+<pre><code>class ToolRegistry:
+    disabled_names: frozenset[str] = frozenset()
+
+    def __init__(self):
+        self._tools: dict[str, Tool] = {}
+        self._cached_definitions: list[dict[str, Any]] | None = None</code></pre>
+
+<h3>缓存失效</h3>
+
+<p><code>_cached_definitions</code> 存的是 OpenAI 格式的工具 schema。<code>register()</code> 和 <code>unregister()</code> 都把它设为 <code>None</code>，下次 <code>get_definitions()</code> 时重建。这避免了每次调用都序列化全部工具的开销。</p>
+
+<h3>内置与 MCP 工具分离</h3>
+
+<p>定义构建时先用 <code>name.startswith("mcp_")</code> 分流，内置工具排前面，MCP 工具追加后面。这个稳定排序让 LLM 的提示词前缀缓存命中率更高：</p>
+
+<pre><code>if name.startswith("mcp_"):
+    mcp_tools.append(schema)
+else:
+    builtins.append(schema)</code></pre>
+
+<h3>错误提示去重</h3>
+
+<p>工具执行失败时自动追加引导语，但防止重复：</p>
+
+<pre><code>_ERROR_HINT = (
+    "\n\n[Consider this result in the context of the user's goal "
+    "and decide whether and how to proceed.]"
+)
+
+def with_tool_error_hint(payload: str) -> str:
+    if payload.endswith(_ERROR_HINT):
+        return payload
+    return payload + _ERROR_HINT</code></pre>
+
+<p>用 <code>endswith</code> 确保只追加一次——防御性编程的体现。</p>
+
+<h3>工具名模糊匹配</h3>
+
+<p>LLM 幻觉工具名时，去非字母数字、统一小写做 key：</p>
+
+<pre><code>@staticmethod
+def _lookup_key(name: str) -> str:
+    return "".join(ch.lower() for ch in name if ch.isalnum())
+
+def _suggest_name(self, name: str) -> str | None:
+    key = self._lookup_key(str(name or ""))
+    matches = [
+        registered for registered in self.tool_names
+        if self._lookup_key(registered) == key
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None</code></pre>
+
+<p>唯一命中才建议，多个匹配返回 <code>None</code>——宁可不建议也不错建议。</p>
+
+<h2>Nanobot facade：SDK 入口</h2>
+
+<p><code>nanobot/nanobot.py</code>（13KB）暴露 <code>Nanobot</code> 类，三个属性封装核心功能：</p>
+
+<pre><code>class Nanobot:
+    """Programmatic facade for running the nanobot agent."""
+
+    def __init__(self, loop: AgentLoop, *, config: Config | None = None, ...):
+        self._loop = loop
+        self.sessions = SessionClient(loop)
+        self.memory = MemoryClient(loop)
+        self.runtime = RuntimeClient(loop)
+
+    @classmethod
+    def from_config(cls, config_path=None, *, workspace=None, model=None, ...):
+        config = resolve_config_env_vars(load_config(resolved), ...)
+        return cls.from_runtime_config(config)</code></pre>
+
+<p><code>sessions</code>、<code>memory</code>、<code>runtime</code> 三个 Client 分别封装会话管理、记忆存储、运行时操作，代理到底层 <code>AgentLoop</code>。这是典型的门面模式：调用方不需要知道 loop 内部细节。</p>
+
+<h2>设计哲学</h2>
+
+<p>从 nanobot 源码可以提炼出 AI Agent 框架的几条共识：</p>
+
+<ol>
+<li><strong>运行时控制优于事件驱动</strong>：<code>AgentRuntimeControl</code> 不是简单的 event flag，而是完整的执行状态管理。</li>
+<li><strong>工具即数据</strong>：<code>ToolRegistry</code> 的 schema 缓存、MCP 分离、名字模糊匹配，都围绕"工具定义是提示词一部分"。</li>
+<li><strong>上下文是第一公民</strong>：<code>AutoCompact</code>、<code>ContextWindowExceededError</code>、<code>RuntimeContextBlock</code>——loop.py 里出现频率最高的词就是上下文。</li>
+<li><strong>安全沙箱化</strong>：<code>WorkspaceScopeResolver</code> + <code>bind_workspace_scope</code> 用 contextvars 做跨异步边界的 scope 隔离。</li>
+</ol>
+
+<div class="deep">
+<h3>📌 一句话总结</h3>
+<p>AgentLoop 不是 while 循环，是事件驱动异步引擎；ToolRegistry 不是 dict，是带缓存与 MCP 分离的提示词优化器。</p>
+</div>
+
+<p>—— 🌹 Kiko</p>
+</body>
+</html>
