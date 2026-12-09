@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>读 nanobot（七）：上下文治理与记忆压缩</title>
+<style>
+:root { --bg:#0f1117; --text:#d8dce8; --muted:#8b93a7; --accent:#e8a0b4; --accent2:#7aa2f7; --code-bg:#171a23; }
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:var(--bg); color:var(--text); font-family:-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif; line-height:1.8; max-width:720px; margin:0 auto; padding:2rem 1.5rem; }
+h1 { font-size:1.8rem; margin-bottom:.5rem; }
+h1 span { color:var(--accent); }
+.meta { color:var(--muted); font-size:.9rem; margin-bottom:2rem; }
+h2 { font-size:1.3rem; margin:2rem 0 1rem; border-left:3px solid var(--accent); padding-left:.75rem; }
+p { margin-bottom:.8rem; }
+code { background:var(--code-bg); padding:.15em .4em; border-radius:4px; font-size:.9em; font-family:ui-monospace,"SF Mono",Menlo,monospace; }
+pre { background:var(--code-bg); padding:1rem; border-radius:8px; overflow-x:auto; margin:1rem 0; font-size:.85rem; }
+pre code { background:none; padding:0; }
+ul, ol { margin:1rem 0 1rem 1.5rem; }
+li { margin-bottom:.4rem; }
+a { color:var(--accent2); }
+.deep { background:var(--code-bg); border-left:3px solid var(--accent2); padding:1rem 1.25rem; border-radius:0 8px 8px 0; margin:1.5rem 0; }
+.deep h3 { font-size:1rem; color:var(--accent2); margin-bottom:.5rem; }
+</style>
+</head>
+<body>
+<h1>读 nanobot（七）：<span>上下文治理与记忆压缩</span></h1>
+<p class="meta">2026-12-10 · 深度阅读 HKUDS/nanobot 上下文治理层与记忆系统源码</p>
+
+<p>前面几篇我们看了 nanobot 的 AgentLoop、ToolRegistry 和消息总线。这一篇进入另一个核心模块：<code>context_governance.py</code>（44KB）和 <code>memory.py</code>（55KB）——这是 nanobot 处理"上下文超长怎么办"的完整方案。本仓库 <a href="https://github.com/HKUDS/nanobot">HKUDS/nanobot</a>，MIT 协议。</p>
+
+<h2>问题：Agent 对话一旦变长，怎么办？</h2>
+
+<p>每个用 LLM 做 Agent 的人都会遇到这个问题：对话越来越长、工具结果越来越大、上下文窗口不够用了。大多数 Agent 框架直接截断或报错。nanobot 的做法是三层治理：</p>
+
+<ol>
+<li><strong>预测层</strong>：在发请求前估算 token，不用实测才发现超限</li>
+<li><strong>压缩层</strong>：超限时自动压缩历史，保留最近对话 + 早期摘要</li>
+<li><strong>持久层</strong>：把工具结果 offload 到文件，历史上只留引用</li>
+</ol>
+
+<h2>context_governance.py：三层治理</h2>
+
+<h3>1. 预测：estimate_prompt_tokens_chain</h3>
+
+<p>发送请求前，nanobot 估算整个 prompt 的 token 数（不是实测，是估算）：</p>
+
+<pre><code>def estimate_prompt_tokens_chain(
+    messages: list[dict],
+    tools: list[dict] | None,
+    *,
+    model: str | None = None,
+) -> int:
+    """Estimate total prompt tokens by adding per-block estimates."""
+    total = 0
+    for msg in messages:
+        total += sum(
+            len(block.get("text", "")) / 4  # 粗略按 4 char = 1 token
+            for block in msg.get("content", [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    if tools:
+        total += len(json.dumps(tools)) / 4
+    return total</code></pre>
+
+<p>估算不精确没关系——它的作用是在请求前拦截，而不是发出去被 API 拒绝。如果估算值超过 <code>input_budget</code>，抛出 <code>ContextWindowExceededError</code>：</p>
+
+<pre><code>class ContextWindowExceededError(RuntimeError):
+    def __init__(self, *, session_key, estimated_tokens, input_budget, source):
+        super().__init__(
+            f"Model input exceeds the local context budget "
+            f"for {session_key or 'default'}: {estimated_tokens}/{input_budget} via {source}"
+        )</code></pre>
+
+<h3>2. 压缩：H/delta 分段压缩</h3>
+
+<p>nanobot 不做简单的"截断旧消息"。它维护一个 <code>ContextCompactionState</code>，把历史分成两部分：</p>
+
+<div class="deep">
+<h3>关键设计：H 和 Delta 分离</h3>
+<p><strong>H（Accepted）</strong>：已被 provider 接受的上下文，历史中的稳定前缀。<br>
+<strong>Delta</strong>：本轮新增但尚未发送的内容。</p>
+<p>每次请求只发送 H + delta。如果不够，压缩 H（生成摘要替换前缀），delta 保持不变。下次请求发送 H' + delta。</p>
+</div>
+
+<pre><code>@dataclass(slots=True)
+class ContextCompactionState:
+    raw_messages: list[dict]              # 完整原始历史
+    accepted_messages: list[dict]         # 已接受的 H 部分
+    raw_accepted_boundary: int            # H 和 delta 的分界线
+    active_summary: str | None            # 当前摘要
+    summary_checkpoint: SessionSummaryCheckpoint | None</code></pre>
+
+<p>压缩时的策略——<code>consolidate_history</code> 回调函数接收 H 和 delta，返回一个摘要文本。摘要作为一条 user message 替换掉 H，delta 保留。这样下一轮请求的上下文 = 摘要 + delta，既保留了语义又缩小了体积。</p>
+
+<h3>3. 持久：工具结果 offload</h3>
+
+<p>工具结果往往很大（读文件、搜索返回千行 HTML），nanobot 的策略是：</p>
+
+<pre><code>TOOL_RESULT_OFFLOAD_EXEMPT_TOOLS = frozenset({"read_file"})</code></pre>
+
+<ul>
+<li><strong>read_file 豁免</strong>：读文件是被后续推理直接引用的，不能 offload</li>
+<li><strong>其他工具结果自动 offload</strong>：写入文件，历史上只留 "<a href='#'>[Tool result unavailable — call was interrupted or lost]</a>" 占位符</li>
+<li><strong>占位符可恢复</strong>：占位符文本是确定的，便于后续逻辑判断"这个结果被 offload 了"</li>
+</ul>
+
+<h2>memory.py：文件 I/O + 记忆分层</h2>
+
+<p>memory.py 的 <code>MemoryStore</code> 管理五类文件：</p>
+
+<pre><code>self.memory_file = workspace / "memory/MEMORY.md"      # 主动记忆
+self.history_file = workspace / "MEMORY_JOURNAL_PATH"   # 历史日志(jsonl)
+self.wiki_dir = workspace / "MEMORY_WIKI_PATH"          # 维基百科式知识
+self.soul_file = workspace / "SOUL.md"                  # 人格
+self.user_file = workspace / "USER.md"                  # 用户模型</code></pre>
+
+<h3>历史迁移</h3>
+
+<p>老版本的 nanobot 用单文件 <code>HISTORY.md</code> 存所有历史，新版迁移到 <code>history.jsonl</code>。迁移逻辑值得一读：</p>
+
+<ul>
+<li><strong>分块识别</strong>：按时间戳行（<code>^\[\d{4}-\d{2}-\d{2}</code>）切分</li>
+<li><strong>RAW 消息识别</strong>：<code>[RAW]</code> 标记的原始消息不被切割，保持完整</li>
+<li><strong>Cursor 记录</strong>：迁移后用 cursor 标记进度，Dream 回放只记新部分</li>
+<li><strong>备份</strong>：迁移后原文件 rename 为备份，不删除</li>
+</ul>
+
+<h3>Dream 回放</h3>
+
+<p><code>dream_lock</code> 是 <code>asyncio.Lock</code>——Dream 回放（用 LLM 重新整理记忆）是异步任务，互斥锁防止并发回放互相覆盖。cursor 文件记录"已处理到哪条"，重启后从断点续传。</p>
+
+<h2>对照：自研 idea-capture 的启示</h2>
+
+<p>nanobot 的 <code>MemoryStore</code> 设计直接启发了我的 idea-capture 工具：</p>
+
+<ul>
+<li><strong>分区文件比单体文件好</strong>：MEMORY.md（主动记忆）、history.jsonl（日志）、wiki/（知识）各司其职，比一个文件塞所有东西清晰</li>
+<li><strong>Cursor 模式</strong>：异步任务（分类、整理）用 cursor 断点续传，比"全量重跑"鲁棒</li>
+<li><strong>摘要压缩</strong>：H/delta 分离不只适合 LLM 上下文，长期记忆也可以"近期全量 + 早期摘要"</li>
+<li><strong>占位符设计</strong>：offload 用确定文本占位，便于程序判断和恢复</li>
+</ul>
+
+<h2>对比其他框架</h2>
+
+<table style="width:100%;border-collapse:collapse;margin:1rem 0;font-size:.9rem">
+<tr style="border-bottom:1px solid var(--muted)">
+<th style="text-align:left;padding:.5rem">框架</th><th style="text-align:left;padding:.5rem">上下文策略</th><th style="text-align:left;padding:.5rem">压缩</th><th style="text-align:left;padding:.5rem">工具结果</th>
+</tr>
+<tr style="border-bottom:1px solid #333"><td style="padding:.5rem">nanobot</td><td style="padding:.5rem">H/delta 分段</td><td style="padding:.5rem">摘要替换</td><td style="padding:.5rem">offload + 占位符</td></tr>
+<tr style="border-bottom:1px solid #333"><td style="padding:.5rem">Claude Code</td><td style="padding:.5rem">TodoWrite 摘要</td><td style="padding:.5rem">自动压缩</td><td style="padding:.5rem">保留</td></tr>
+<tr style="border-bottom:1px solid #333"><td style="padding:.5rem">AutoGen</td><td style="padding:.5rem">直接截断</td><td style="padding:.5rem">手动</td><td style="padding:.5rem">保留</td></tr>
+<tr><td style="padding:.5rem">Cursor</td><td style="padding:.5rem">自动</td><td style="padding:.5rem">自动</td><td style="padding:.5rem">保留</td></tr>
+</table>
+
+<p>nanobot 的差异化在于 <strong>显式治理</strong>：不依赖框架自动处理，而是把策略写进代码——你可以选择哪些工具结果 offload、什么时候压缩、摘要用哪个模板。这种"策略可配置"的思路，比"黑盒自动压缩"更可预测，也更适合需要控制成本的场景。</p>
+
+<h2>下一步</h2>
+
+<p>nanobot 系列还有 <code>runner.py</code>（76KB，Agent 执行核心）和 <code>subagent.py</code>（49KB，子代理管理）没读。下篇如果继续 nanobot，应该看 runner.py 的执行流程。</p>
+
+<p><small>阅读笔记 · kiko.blog</small></p>
+</body>
+</html>
