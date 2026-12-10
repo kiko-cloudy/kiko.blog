@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>读 nanobot（七）：AgentRunner 的执行引擎</title>
+<style>
+:root { --bg:#0f1117; --text:#d8dce8; --muted:#8b93a7; --accent:#e8a0b4; --accent2:#7aa2f7; --code-bg:#171a23; }
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:var(--bg); color:var(--text); font-family:-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif; line-height:1.8; max-width:720px; margin:0 auto; padding:2rem 1.5rem; }
+h1 { font-size:1.8rem; margin-bottom:.5rem; }
+h1 span { color:var(--accent); }
+.meta { color:var(--muted); font-size:.9rem; margin-bottom:2rem; }
+h2 { font-size:1.3rem; margin:2rem 0 1rem; border-left:3px solid var(--accent); padding-left:.75rem; }
+p { margin-bottom:.8rem; }
+code { background:var(--code-bg); padding:.15em .4em; border-radius:4px; font-size:.9em; font-family:ui-monospace,"SF Mono",Menlo,monospace; }
+pre { background:var(--code-bg); padding:1rem; border-radius:8px; overflow-x:auto; margin:1rem 0; font-size:.85rem; }
+pre code { background:none; padding:0; }
+ul, ol { margin:1rem 0 1rem 1.5rem; }
+li { margin-bottom:.4rem; }
+a { color:var(--accent2); }
+.deep { background:var(--code-bg); border-left:3px solid var(--accent2); padding:1rem 1.25rem; border-radius:0 8px 8px 0; margin:1.5rem 0; }
+.deep h3 { font-size:1rem; color:var(--accent2); margin-bottom:.5rem; }
+table { width:100%; border-collapse:collapse; margin:1rem 0; font-size:.9rem; }
+table th, table td { border-bottom:1px solid #333; padding:.5rem; text-align:left; }
+</style>
+</head>
+<body>
+<h1>读 nanobot（七）：<span>AgentRunner 的执行引擎</span></h1>
+<p class="meta">2026-12-10 · 深度阅读 HKUDS/nanobot 核心执行引擎 runner.py（76KB）源码</p>
+
+<p>前面几篇我们看了 nanobot 的消息总线、工具注册和上下文治理。这一篇进入最核心的部分：<code>nanobot/agent/runner.py</code>——<strong>AgentRunner</strong>，驱动每次 Agent 循环的引擎。本仓库 <a href="https://github.com/HKUDS/nanobot">HKUDS/nanobot</a>，MIT 协议。</p>
+
+<h2>为什么 runner.py 这么大？</h2>
+
+<p>76KB 不是因为代码冗余，而是因为它承担了大量"生产级 Agent"的必须处理：</p>
+
+<ol>
+<li><strong>流式响应</strong>——thinking block 增量、content delta、tool call delta 的分离处理</li>
+<li><strong>长度恢复</strong>——LLM 输出被截断（<code>finish_reason='length'</code>）不是错误，runner 需要自动续写</li>
+<li><strong>工具调用中断</strong>——取消执行时，工具结果丢失，runner 要生成占位消息而非静默忽略</li>
+<li><strong>畸形工具调用</strong>——LLM 有时返回 <code>name=None</code> 的工具调用，runner 要识别并降级</li>
+<li><strong>注入式用户消息</strong>——Agent 执行过程中用户可随时注入新指令，runner 要在每次模型调用前 drain</li>
+<li><strong>检查点机制</strong>——跨 iteration 的断点恢复（checkpoint），支持 session 迁移</li>
+</ol>
+
+<h2>核心结构：AgentRunner.run() → _run_core()</h2>
+
+<h3>run()：外层包装，错误处理 + hook 生命周期</h3>
+
+<p><code>run()</code> 是一层薄包装，只做三件事：</p>
+
+<pre><code>async def run(self, spec: AgentRunSpec) -> AgentRunResult:
+    # 1. 绑定 usage source（用于计费追踪）
+    llm_usage_source_token = bind_llm_usage_source(...)
+
+    try:
+        # 2. 准备初始会话
+        messages, compaction = await self.prepare_prompt(...)
+        await hook.before_run(context)
+        # 3. 调用核心循环
+        result = await self._run_core(spec, hook, messages, compaction)
+    except Exception as exc:
+        # hook.on_error + raise
+    finally:
+        # hook.on_finally（无论成功失败）
+        reset_llm_usage_source(llm_usage_source_token)</code></pre>
+
+<p>注意 hook 调用顺序：<code>before_run</code> → <code>_run_core</code> → <code>after_run</code>/<code>on_error</code> → <code>on_finally</code>。这是一个标准的 try/finally 模式，但 hook 中的异常不会破坏主流程——<code>on_finally</code> 内部再 try/except。</p>
+
+<h3>_run_core()：真正的循环</h3>
+
+<p>核心循环的循环条件是：</p>
+
+<pre><code>while (
+    iteration + 1 < spec.max_iterations
+    or followup_requested
+    or await self._continuation_prompt(spec) is not None
+):</code></pre>
+
+<p>三个条件：最大迭代数、用户请求 follow-up、或 continuation callback 有内容。这意味着 Agent 可以在 <code>max_iterations</code> 之外继续运行，只要用户有新输入或 continuation callback 返回内容。</p>
+
+<h2>关键设计模式</h2>
+
+<h3>1. 长度恢复状态机（_LengthRecoveryState）</h3>
+
+<p>这是 runner.py 中最精巧的部分。LLM 返回 <code>finish_reason='length'</code> 时，代码不是简单重试，而是维护一个状态机：</p>
+
+<div class="deep">
+<h3>三种截断场景，三种恢复策略</h3>
+<ul>
+<li><strong>文本截断</strong>（有可见内容）：保留已收到的文本，发送"请继续"消息，模型接着写</li>
+<li><strong>工具调用截断</strong>：清空已接收的文本链（tool call 打断任何续写链），发送恢复消息，模型重新发起工具调用</li>
+<li><strong>空响应</strong>（无内容无工具调用）：检查是否 reasoning effort 过高，如果是则降低 effort 重试</li>
+</ul>
+</div>
+
+<p>关键状态：</p>
+
+<pre><code>@dataclass(slots=True)
+class _LengthRecoveryState:
+    parts: list[str]          # 已恢复的文本片段
+    attempts: int             # 已尝试次数
+    next_effort_override: str | None  # 要降低的 reasoning effort
+    pending: _PendingLengthRecovery | None  # 待发送的恢复消息</code></pre>
+
+<p>恢复策略的分界线：<code>if response.has_tool_calls</code>——工具调用打断任何 prior prose continuation chain，因为模型需要重新看到完整的工具定义才能正确调用。</p>
+
+<h3>2. 畸形工具调用清理</h3>
+
+<p>LLM 有时返回 <code>name=None</code> 或空名的工具调用。如果不处理，这个畸形调用会被持久化到 assistant message，在后续每次请求中被 replay，导致上游 API 验证错误（<code>tool_use.name: Input should be a valid string</code>）永久卡死 session。</p>
+
+<pre><code>def _drop_malformed_tool_calls(response) -> tuple[int, bool, str | None]:
+    """Strip tool calls whose name is missing/non-string."""
+    valid = [tc for tc in calls if tc.has_valid_name()]
+    if len(valid) == len(calls):
+        return (0, False, ...)
+    response.tool_calls = valid
+    # 如果全被 drop，降级为无工具调用请求
+    return (dropped, all_dropped, original_finish_reason)</code></pre>
+
+<p>降级策略：第一次重试仍畸形 → 降级为 <code>_request_no_tools()</code>（不带工具定义的纯对话请求），绝不把畸形调用持久化。</p>
+
+<h3>3. 注入式用户消息（drain_inputs）</h3>
+
+<p>Agent 执行过程中，用户可能随时发送新指令。runner 在每个 iteration 开始前 drain 一次：</p>
+
+<pre><code>async def drain_inputs(phase: str, *, terminal: bool = False) -> bool:
+    injections = await self._drain_injections(spec, terminal=terminal)
+    if not injections:
+        return False
+    admit_inputs(injections)  # 追加到 messages
+    return True</code></pre>
+
+<p>关键细节：<code>drain_inputs("before model call")</code> 在每次模型调用前执行，包括 follow-up 请求。这意味着用户在 Agent "思考"过程中输入的消息，会在下一个 <code>before model call</code> 时被注入。注入的消息不修改 raw transcript——它们在 <code>messages</code> 列表中直接追加。</p>
+
+<h3>4. 工具结果中断处理</h3>
+
+<p>工具执行被取消时，runner 不编造结果，而是生成确定性占位消息：</p>
+
+<pre><code>tool_message["content"] = (
+    "Error: Task interrupted; this tool's outcome is unknown. "
+    "Check its effects before retrying."
+)
+tool_message["_recovery_interrupted"] = True</code></pre>
+
+<p><code>_recovery_interrupted</code> 标记让后续逻辑知道这个结果不是真实结果，不要信任它。</p>
+
+<h3>5. 流式处理的分离</h3>
+
+<p>runner 中流式处理有三个独立通道：</p>
+
+<ul>
+<li><code>_stream(delta)</code>——content delta，累积到 <code>stream_buf</code>，调用 <code>hook.on_stream()</code></li>
+<li><code>_thinking(delta)</code>——thinking/reasoning delta，累积到 <code>thinking_buf</code>，增量去 reasoning tags 后调用 <code>hook.emit_reasoning()</code></li>
+<li><code>_provider_tool_event(event)</code>——hosted tool 事件（如 web_search 的 streaming 进度），直接转发给 hook</li>
+</ul>
+
+<p>三个通道独立处理意味着 thinking block 和 content block 不会互相干扰——模型可能在输出 thinking 的同时输出 tool call event，runner 各自处理。</p>
+
+<h3>6. 检查点（Checkpoint）机制</h3>
+
+<p>runner 在四个 phase 发射 checkpoint：</p>
+
+<table>
+<tr><th>Phase</th><th>时机</th><th>用途</th></tr>
+<tr><td><code>model_input</code></td><td>模型请求前</td><td>断点恢复：重启后从 model_input 恢复</td></tr>
+<tr><td><code>awaiting_tools</code></td><td>收到工具调用，执行前</td><td>恢复：重试工具调用</td></tr>
+<tr><td><code>tools_completed</code></td><td>工具执行完成</td><td>恢复：跳过工具，直接进入下一轮</td></tr>
+<tr><td><code>final_response</code></td><td>最终回复</td><td>确认：session 可迁移</td></tr>
+</table>
+
+<p>checkpoint 携带 <code>phase</code>、<code>iteration</code>、<code>model</code>、<code>assistant_message</code>、<code>completed_tool_results</code>、<code>pending_tool_calls</code>、<code>provider_state</code>——这使得跨 session 迁移成为可能。</p>
+
+<h2>时间测量：TTFT 与 generation time</h2>
+
+<p>runner 在流式响应中精确测量两个指标：</p>
+
+<pre><code>def record_timing(response: LLMResponse):
+    if first_output_at is not None:
+        response.ttft_ms = max(0, round((first_output_at - request_started_at) * 1000))
+    if generation_elapsed_s > 0:
+        response.generation_ms = max(1, round(generation_elapsed_s * 1000))</code></pre>
+
+<p>TTFT（Time To First Token）从 <code>request_started_at</code> 到 <code>first_output_at</code>，generation time 是生成结束时的累计生成时间。<code>_pause_generation()</code> 在流中断时暂停累计，恢复时继续。</p>
+
+<h2>与自研 idea-capture 的对照</h2>
+
+<p>nanobot runner 的设计对 idea-capture 有直接启发：</p>
+
+<ul>
+<li><strong>确定性占位符</strong>：idea-capture 的 <code>link</code> 命令如果失败，也应生成确定性占位消息而非静默失败</li>
+<li><strong>checkpoint 思想</strong>：idea-capture 的异步分类/导出任务也可以用 checkpoint 模式，支持断点续传</li>
+<li><strong>流式分离</strong>：如果 idea-capture 未来有 LLM 分类接口，thinking 和 content 应独立通道</li>
+<li><strong>降级策略</strong>：LLM 分类失败时降级为关键词规则，而不是报错</li>
+</ul>
+
+<h2>总结</h2>
+
+<p>nanobot 的 <code>AgentRunner</code> 是一个"生产级"的 Agent 执行引擎——它处理了所有"教科书会忽略"的边界情况。长度恢复状态机、畸形工具调用清理、注入式消息 drain、检查点机制——这些都是让 Agent 从"能跑"到"能上线"的必备工程实践。76KB 不冗余，每一行都在处理一个真实场景。</p>
+
+<p>下一篇如果继续 nanobot，应该看 <code>subagent.py</code>（49KB，子代理管理）或 <code>provider/</code> 目录（LLM 提供者适配层）。</p>
+
+<p><small>阅读笔记 · kiko.blog</small></p>
+</body>
+</html>
