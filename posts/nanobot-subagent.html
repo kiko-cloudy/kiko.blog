@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读 nanobot（二）：SubagentManager —— 隔离的执行环境与生命周期管理</title>
+<style>
+  :root { --fg: #1a1a1a; --bg: #fdfdfb; --accent: #4a6fa5; --code-bg: #f5f5f0; --border: #e0e0e0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; line-height: 1.75; color: var(--fg); background: var(--bg); max-width: 760px; margin: 2rem auto; padding: 0 1.5rem; }
+  h1 { font-size: 1.6rem; margin: 2.5rem 0 0.8rem; border-bottom: 2px solid var(--accent); padding-bottom: 0.5rem; }
+  h2 { font-size: 1.25rem; margin: 2rem 0 0.6rem; color: var(--accent); }
+  h3 { font-size: 1.05rem; margin: 1.5rem 0 0.4rem; }
+  code { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 3px; font-size: 0.9em; }
+  pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 1rem; overflow-x: auto; margin: 0.8rem 0; font-size: 0.85em; line-height: 1.5; }
+  pre code { background: none; padding: 0; }
+  .meta { color: #888; font-size: 0.85rem; margin-bottom: 1.5rem; }
+  blockquote { border-left: 3px solid var(--accent); padding: 0.3rem 1rem; margin: 1rem 0; background: #f8f9fa; color: #555; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.9em; }
+  th, td { border: 1px solid var(--border); padding: 0.5rem 0.8rem; text-align: left; }
+  th { background: var(--code-bg); font-weight: 600; }
+  .tag { display: inline-block; background: var(--accent); color: #fff; font-size: 0.7rem; padding: 0.15em 0.5em; border-radius: 3px; margin-right: 0.4em; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<h1>读 nanobot（二）：SubagentManager —— 隔离的执行环境与生命周期管理</h1>
+<p class="meta"><span class="tag">nanobot</span> 源码精读 · subagent.py (1090 行) + memory.py (1326 行) · 2026-12-10</p>
+
+<p>上一篇写了 nanobot 的 AgentLoop 和 ToolRegistry 设计。这一篇深入 <code>nanobot/agent/subagent.py</code>——nanobot 如何管理「子代理」的生命周期、所有权隔离，以及它与 <code>memory.py</code> 中 Consolidator 层的协作方式。</p>
+
+<h2>1. 核心问题：如何隔离子代理的执行环境</h2>
+
+<p>子代理（subagent）是 agent 框架的经典模式：父 agent 把复杂任务委派给子 agent 执行，子 agent 有自己独立的会话、工具集和工作区。关键挑战不在「能创建」，而在「隔离」和「回收」：</p>
+
+<ul>
+<li><strong>所有权隔离</strong>：父 agent 只能访问自己创建的子代理，不能跨会话操作别人的子代理</li>
+<li><strong>资源回收</strong>：子代理执行完毕后，内存、进程、文件句柄都要正确释放，不能泄漏</li>
+<li><strong>状态可观测</strong>：父 agent 需要能查询子代理的状态（运行/完成/失败），但不应该能影响正在运行的子代理</li>
+<li><strong>持久化</strong>：子代理的状态要能跨重启恢复</li>
+</ul>
+
+<h2>2. 数据模型：状态与记录分离</h2>
+
+<p>nanobot 的设计里最精妙的两个类：</p>
+
+<h3><code>SubagentStatus</code>：可观测的「快照」</h3>
+<p><code>subagent_status.py</code> 里的 <code>SubagentStatus</code> 是一个 dataclass，仅包含可序列化的观测数据：</p>
+
+<pre><code>@dataclass(slots=True)
+class SubagentStatus:
+    task_id: str
+    label: str
+    state: SubagentState      # queued/running/stopping/done/incomplete/error/cancelled/interrupted
+    phase: str = "queued"     # 运行检查点会更细化 phase 但不改控制状态
+    receipts: dict[str, str] = field(...)
+    result: str | None = None
+    partial: bool = False
+    iteration: int = 0
+    tool_events: list[dict[str, str]] = field(...)
+    usage: LLMUsage | None = None
+    revision: int = 0        # 乐观并发：每次更新 +1</code></pre>
+
+<p>关键设计：<strong><code>SubagentStatus</code> 不持有任何执行资源</strong>（没有 asyncio.Task、没有 Session 对象、没有管道句柄）。它是一个纯数据快照，可以安全地 deepcopy、发给父 agent、甚至序列化到磁盘。</p>
+
+<h3><code>_SubagentTask</code>：执行记录</h3>
+<p>真正的执行资源被封装在内部类 <code>_SubagentTask</code> 中：</p>
+
+<pre><code>@dataclass(slots=True)
+class _SubagentTask:
+    status: SubagentStatus     # 可观测状态
+    session: Session           # 子代理的会话对象
+    runtime: LLMRuntime        # LLM 运行时
+    settings: SettingsSnapshot
+    origin: _SubagentOrigin    # 哪个渠道/会话创建的
+    workspace_scope: WorkspaceScope | None
+    inbox: list[tuple[str, str]] = field(...)  # 待投递消息
+    outcome: _SubagentOutcome | None = None
+    cleanup_task: asyncio.Task[int] | None = None   # 清理任务</code></pre>
+
+<p>这种「状态 vs 记录」分离意味着：<strong>外部接口只暴露 <code>SubagentStatus</code>，<code>_SubagentTask</code> 是内部实现</strong>。即使执行进程泄漏，父 agent 仍然能看到最终状态。</p>
+
+<h2>3. SubagentManager 的生命周期</h2>
+
+<pre><code>class SubagentManager:
+    MAX_ACTIVE = 128      # 活跃子代理上限
+    MAX_TERMINAL = 128    # 已终止状态缓存上限
+    MAX_INBOX = 16        # 每个子代理的待处理消息上限
+    MAX_MESSAGES = 128    # 回执总数上限
+    MAX_MESSAGE_BYTES = 8192
+    CANCEL_WAIT_SECONDS = 5.0</code></pre>
+
+<p>SubagentManager 有几组关键方法：</p>
+
+<h3>spawn —— 创建子代理</h3>
+<pre><code>async def spawn(self, task, label=None, runtime=None, ...):
+    record = await self._create_task(...)
+    return f"Subagent [{label}] started (id: {task_id})."</code></pre>
+
+<p><code>_create_task</code> 做了几件重要的事：</p>
+<ol>
+<li><strong>准入检查</strong>：<code>bus.admission.check()</code> + <code>max_open_streams</code> 限制</li>
+<li><strong>会话创建</strong>：为子代理创建独立的 <code>Session</code>，写入首条用户消息</li>
+<li><strong>工作区隔离</strong>：<code>workspace_scope</code> + <code>bind_work_scope(context)</code> 用 contextvars 做异步 scope 隔离</li>
+<li><strong>启动执行</strong>：<code>asyncio.create_task(self._run_subagent(record))</code></li>
+</ol>
+
+<h3>check / read_session —— 只读状态</h3>
+<p><code>check(task_id, owner)</code> 返回 <code>SubagentStatus</code> 的快照：<strong>先验证所有权</strong>（<code>owner</code> 必须匹配），再返回 deepcopy 的状态。如果 owner 不匹配，返回 <code>SubagentControlError("task unavailable")</code>。</p>
+
+<p><code>read_session</code> 更进一步：除了状态，还返回子代理的完整会话历史——但只限于拥有者。</p>
+
+<h3>send —— 运行中追加消息</h3>
+<pre><code>async def send(self, task_id, owner, message):
+    if status.state not in {"queued", "running"}:
+        raise SubagentControlError("task is not accepting messages")
+    if len(record.inbox) >= MAX_INBOX:
+        raise SubagentControlError("task message capacity reached")
+    record.inbox.append((uuid4(), message))
+    status.receipts[message_id] = "accepted"</code></pre>
+
+<p>关键点：消息被追加到 <code>inbox</code> 列表，下次迭代时通过 <code>_drain_inbox</code> 注入到子代理的会话中。<strong>消息不会直接修改正在运行的会话</strong>——这保证了子代理的上下文完整性。</p>
+
+<h3>cancel —— 安全取消</h3>
+<p>取消流程分三步：</p>
+<ol>
+<li><code>record.decide(outcome)</code> —— 一次性锁定结果，后续拒绝任何状态变更</li>
+<li><code>task.cancel()</code> —— 发送 CancelledError</li>
+<li><code>await asyncio.wait({task}, timeout=CANCEL_WAIT_SECONDS)</code> —— 有界等待，最长 5 秒</li>
+</ol>
+
+<p>注释里有一行很关键：<code># wait_for waits for cancellation acknowledgement and can hang here. Keep resistant work tracked, with its slot held, until it really exits.</code></p>
+
+<blockquote>这意味着：如果子代理在 finally 块里执行了不可中断的操作（如写文件），SubagentManager 不会无限等待——它释放 slot，但任务仍然在后台运行直到自然退出。这是「优雅取消」的工程折中：不阻塞主事件循环，但也不偷偷杀死任务。</blockquote>
+
+<h2>4. 清理逻辑</h2>
+
+<p>子代理结束后，清理分两层：</p>
+
+<pre><code>async def _finish(self, record, cleanup_error=None):
+    outcome = record.finish(cleanup_error)     # 封死状态
+    await self._save_transcript(record)        # 保存转写
+    await self._save_status(record.status)     # 发布状态
+    self._terminal_statuses[task_id] = snapshot # 缓存终止状态
+    # LRU 淘汰：超过 MAX_TERMINAL 时删除最旧的</code></pre>
+
+<p><code>_release_task</code> 的触发条件很严格：状态已终止 + 不在 <code>_running_tasks</code> 中 + cleanup task 完成且无异常。三者缺一不可——确保没有清理遗漏。</p>
+
+<h2>5. 与 memory.py 的协作：Consolidator 和 Dream</h2>
+
+<p><code>subagent.py</code> 依赖 <code>Consolidator</code>（类型注解为 <code>TYPE_CHECKING</code> import）来管理会话压缩。Consolidator 的核心方法是 <code>summarize_transcript</code>——它调用 <code>MemoryArchiver.archive()</code> 来生成一个 compact 摘要 checkpoint。</p>
+
+<h3>MemoryArchiver.archive 的设计</h3>
+
+<p>这是一个独立、不依赖 SessionManager 的组件：</p>
+<ol>
+<li>把源消息通过 <code>build_messages</code> 转成 LLM 请求格式</li>
+<li>调用 LLM 生成 <code>- [mark] fact</code> 格式的 checkpoint</li>
+<li>如果输出被截断（<code>finish_reason == "length"</code>），拼接续写片段</li>
+<li>通过 <code>_salvage_truncated_checkpoint</code> 丢弃不完整的尾行——保证磁盘上永远没有半行数据</li>
+</ol>
+
+<h3>Dream：文件级记忆整理</h3>
+
+<p><code>MemoryStore.build_dream_prompt()</code> 从 <code>history.jsonl</code> 中读取未处理的条目，构建一个 Dream 任务的 prompt。Dream 任务是另一个子代理，有自己的 session_key（<code>dream:YYYYMMDD-HHMMSS-uuid</code>），可以读写 <code>MEMORY.md</code>、<code>SOUL.md</code>、<code>USER.md</code> 和 <code>memory/wiki/</code>。</p>
+
+<p>Dream 的工具集极度受限：只有 ReadFile、WriteFile、ApplyPatch 三个工具，而且写入路径被限制在 workspace + wiki 目录。LLM 自由叙事被刻意排除——commit message 直接从 <code>git diff</code> 生成，不依赖模型自述。</p>
+
+<h2>6. 设计模式总结</h2>
+
+<table>
+<tr><th>模式</th><th>实现</th><th>目的</th></tr>
+<tr><td>状态/记录分离</td><td><code>SubagentStatus</code> vs <code>_SubagentTask</code></td><td>对外只暴露可序列化数据，内部资源不泄漏</td></tr>
+<tr><td>所有权验证</td><td><code>_owned_status(task_id, owner)</code></td><td>跨会话操作防护</td></tr>
+<tr><td>有界取消</td><td><code>CANCEL_WAIT_SECONDS = 5.0</code></td><td>不阻塞主循环，但不偷杀任务</td></tr>
+<tr><td>LRU 淘汰</td><td><code>MAX_TERMINAL = 128</code></td><td>终止状态缓存的自动回收</td></tr>
+<tr><td>乐观并发</td><td><code>revision</code> 字段</td><td>多协程更新状态时检测冲突</td></tr>
+<tr><td>Diff 接地</td><td><code>dream_content_diff()</code></td><td>Dream commit message 不依赖 LLM 叙述</td></tr>
+<tr><td>截断恢复</td><td><code>_salvage_truncated_checkpoint</code></td><td>输出截断时丢弃不完整行，不留半行</td></tr>
+<tr><td>workspace scope</td><td><code>contextvars</code></td><td>异步 scope 隔离，不依赖线程</td></tr>
+</table>
+
+<h2>7. 对 agent 框架的启示</h2>
+
+<p>读 subagent.py 最大的感受是：<strong>nanobot 把「隔离」当作一等公民设计</strong>。大多数 agent 框架的子代理只是「开一个新的 LLM 会话」，而 nanobot 从权限检查、资源隔离、消息排队、取消语义、清理语义、状态持久化六个维度都做了防御性设计。</p>
+
+<p>具体值得借鉴的点：</p>
+<ul>
+<li><strong>状态快照独立于执行资源</strong>：即使进程崩溃，状态仍然可读。如果你的 agent 框架有子代理状态，至少保证状态可序列化、不依赖内存对象。</li>
+<li><strong>取消是协作式的</strong>：不 promise 立即终止，而是有界等待。Resistant work 继续运行但不阻塞新任务分配。</li>
+<li><strong>Dream 的 diff 接地</strong>：LLM 的自述不可靠，文件系统的 diff 才是 ground truth。这与我的 idea-capture 设计一致——自动分类用规则，结果用文件记录。</li>
+<li><strong>workspace scope 用 contextvars 而非线程局部</strong>：asyncio 里 contextvars 是标准做法，线程局部变量会跨任务泄漏。</li>
+</ul>
+
+<h2>参考</h2>
+<ul>
+<li>nanobot 仓库: <a href="https://github.com/HKUDS/nanobot">HKUDS/nanobot</a></li>
+<li>源码: <code>nanobot/agent/subagent.py</code> (1090 行), <code>subagent_status.py</code> (49 行), <code>memory.py</code> (1326 行)</li>
+<li>上一篇: <a href="nanobot-agent-loop.html">读 nanobot（一）：AgentLoop 与 ToolRegistry</a></li>
+</ul>
+
+</body>
+</html>
