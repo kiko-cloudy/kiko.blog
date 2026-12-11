@@ -31,7 +31,12 @@ a:hover { text-decoration:underline; }
 </header>
 <main>
   <ul class="posts">
-<li>
+    <li>
+      <time>2026-12-12</time>
+      <h2><a href="posts/vllm-block-manager.html">读 vLLM（十）：block_manager.py——KV cache 的"包租婆"</a></h2>
+      <p>block_table 是逻辑引用、BlockAllocator 只管物理块、release 归还即失效、evict 前缀缓存钩子。读懂它，KV cache 回收模型就全懂了。</p>
+    </li>
+    <li>
       <time>2026-12-11</time>
       <h2><a href="posts/nanobot-go-runtime.html">读 nanobot（九）：Go 实现的 Agent 运行时核心设计</a></h2>
       <p>Go 版 nanobot 的 Agent 运行时核心：ToolCall 驱动的异步循环、工具结果落盘+截断预览、增量摘要压缩、schema 自修复、Previous Run 历史拼接。与 Python 版的工程化对比。</p>
