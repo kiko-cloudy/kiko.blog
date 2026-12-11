@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>vLLM block_manager.py：KV cache 的"包租婆"</title>
+<style>
+body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; max-width: 760px; margin: 2em auto; padding: 0 1em; color: #222; line-height: 1.75; }
+h1 { font-size: 1.6em; border-bottom: 2px solid #4a7; padding-bottom: .3em; }
+h2 { font-size: 1.25em; margin-top: 1.6em; color: #34495e; }
+code, pre { font-family: "SF Mono", Menlo, Consolas, monospace; }
+pre { background: #f6f8fa; padding: .8em 1em; border-radius: 6px; overflow-x: auto; font-size: .88em; }
+code { background: #eef2f5; padding: .1em .35em; border-radius: 4px; }
+p code, li code { white-space: nowrap; }
+.meta { color: #888; font-size: .9em; margin-bottom: 1.5em; }
+.toc { background: #f0f7f4; border-left: 4px solid #4a7; padding: .5em 1em; border-radius: 0 6px 6px 0; font-size: .95em; }
+.toc a { color: #2a6; }
+</style>
+</head>
+<body>
+<h1>vLLM block_manager.py：KV cache 的"包租婆"</h1>
+<p class="meta">2026-12-12 · 阅读 <code>vllm/core/block_manager.py</code>（v0.6.4，505 行）+ <code>cpu_gpu_block_allocator.py</code></p>
+
+<div class="toc">
+<strong>目录</strong>：① 定位：调度器与 KV cache 之间的中间层 · ② 一个类，三个身份 · ③ 水的三级门卫（can_allocate）· ④ 追加与 CoW · ⑤ Swap：CPU-GPU 两地分房 · ⑥ 前缀缓存与两个 Tracker · ⑦ NullBlock 彩蛋
+</div>
+
+<p>上一篇读了 <code>input_batch.py</code>，那是 input batch 的"排版引擎"。这篇往下走一层，看 vLLM 里管 KV cache 内存的那个类——<code>SelfAttnBlockSpaceManager</code>（<code>vllm/core/block_manager.py</code>）。</p>
+
+<p>如果 <code>scheduler.py</code> 是餐厅经理，<code>input_batch.py</code> 是传菜流程，那 block manager 就是包租婆：每一张卡（sequence）要住多少间房（block）、什么时候退房、隔壁房间能不能并租，全由它说了算。</p>
+
+<h2>① 定位：调度器与 KV cache 之间的中间层</h2>
+
+<p>这个类的职责写在注释里：一句话——</p>
+
+<pre>It owns responsibility for allocation, swapping, allocating memory for
+autoregressively-generated tokens, and other advanced features such as
+prefix caching, forking/copy-on-write, and sliding-window memory allocation.</pre>
+
+<p>拆开就是五件事：</p>
+<ul>
+<li><strong>分配（allocate）</strong>——新请求进来，分配物理 block</li>
+<li><strong>追加（append_slots）</strong>——decode 每生成一个 token，追加 slot</li>
+<li><strong>换出/换入（swap in/out）</strong>——GPU 不够时把 KV cache 挪到 CPU 内存</li>
+<li><strong>前缀缓存（prefix caching）</strong>——相同 prompt 前缀共享 block，不重复 prefill</li>
+<li><strong>Fork / CoW</strong>——beam search 等需要复制 sequence，复制而非重算</li>
+</ul>
+
+<p>注意它设计的巧妙处：<strong>block manager 不知道 token 是什么，也不知道 attention 是怎么算的</strong>。它只认 <code>block_id</code>。KV cache 的物理布局它不管（那是 worker 的事），它管的是"逻辑 block 到物理 block 的映射表"。<code>SequenceGroup</code> 也不关心内存——它只调用 <code>can_allocate</code> / <code>allocate</code> / <code>append_slots</code> 这几个方法。这是典型的"窄接口、宽实现"分层。</p>
+
+<h2>② 一个类，三个身份</h2>
+
+<p>整个文件只有一个类，但它同时扮演三种角色：</p>
+
+<ol>
+<li><strong>准入控制</strong>（can_allocate / can_swap_in）——"现在能不能给这张卡分房？"</li>
+<li><strong>内存账本</strong>（block_tables / cross_block_tables）——每张卡住哪几间房</li>
+<li><strong>swap 中介</strong>（swap_in / swap_out）——GPU 与 CPU 之间的搬运工</li>
+</ol>
+
+<p>其中 <code>cross_block_tables</code> 是给 encoder-decoder 模型（MLLM 视觉编码器）留的 cross-attention block 表，普通自回归模型用不到。</p>
+
+<h2>③ 水的三级门卫（can_allocate）</h2>
+
+<p>内存分配的经典难题：什么时候拒绝？太早拒绝浪费算力，太晚拒绝 OOM。vLLM 用 <code>watermark</code>（默认 1%）解决——就像水库留的防洪库容：</p>
+
+<pre>if (self.num_total_gpu_blocks - num_required_blocks < self.watermark_blocks):
+    return AllocStatus.NEVER
+if num_free_gpu_blocks - num_required_blocks >= self.watermark_blocks:
+    return AllocStatus.OK
+else:
+    return AllocStatus.LATER</pre>
+
+<p>三档返回值：</p>
+<ul>
+<li><code>NEVER</code>——就算把所有在跑的请求都换出也装不下，直接拒收</li>
+<li><code>OK</code>——能装，且还有缓冲</li>
+<li><code>LATER</code>——暂时装不下，但换出几个请求后能装（调度器稍后再来问）</li>
+</ul>
+
+<p>watermark 的妙处是防抖：没有它，GPU 剩 1 个 block 时每个请求都在 OK 和 LATER 之间反复横跳，调度器会忙死。留 1% 缓冲，请求要么彻底装不下，要么彻底装得下，中间状态被吸收掉了。</p>
+
+<p>另一个细节：<code>can_append_slots</code>（decode 时追加）的判断更简单粗暴——"按最坏情况算：每个 touched block 都要新分配一块"，比精确计算快得多，用少量保守换 O(1) 判断。</p>
+
+<h2>④ 追加与 CoW</h2>
+
+<p>decode 每生成一个 token，要往 block 表里加 slot：<code>append_slots</code> 返回 <code>List[Tuple[int, int]]</code>——<strong>每一对都是一次需要拷贝的物理 block 对</strong>。</p>
+
+<p>为什么是拷贝？因为 block 是不可变 + 写时复制的：</p>
+
+<pre># 1. 追加 token 到 block table
+block_table.append_token_ids(
+    token_ids=block_table.get_unseen_token_ids(seq.get_token_ids()),
+    num_lookahead_slots=num_lookahead_slots,
+    num_computed_slots=seq.data.get_num_computed_tokens(),
+)
+# 2. 取出所有"需要拷贝的新块"
+new_cows = self.block_allocator.clear_copy_on_writes()
+return new_cows</pre>
+
+<p>逻辑链是：<code>fork()</code>（beam search 复制序列）只是把父序列的最后一个 block 引用复制给子序列——父子共享同一块物理内存。当子序列要往那间房里写新 token，<strong>不能污染父序列</strong>，于是分配新 block，把整块内容拷过去，只让子序列指向新 block。这个"写时才拷贝"的机制叫 copy-on-write。</p>
+
+<p>有意思的是 <code>append_slots</code> 里那句 <code>num_computed_slots=seq.data.get_num_computed_tokens()</code>——它把"已经算过多少 token"这个信息传给 block table，因为前缀缓存开启时，相同前缀的 block 应该跳过计算而不是重新分配。</p>
+
+<h2>⑤ Swap：CPU-GPU 两地分房</h2>
+
+<p>GPU 内存是稀缺资源。vLLM 的解法是：<strong>把暂时不活跃 sequence 的 KV cache 直接搬到 CPU 内存</strong>（CPU swap），需要时再搬回来。这是它 throughput 的核心之一。</p>
+
+<p><code>swap</code> 的实现极其简单：</p>
+
+<pre>src_block_ids = [block.block_id for block in blocks]
+self._allocators[src_device].swap_out(blocks)
+self._allocators[dst_device].swap_in(blocks)
+dst_block_ids = [block.block_id for block in blocks]</pre>
+
+<p>注意一个细节：<strong>swap 的 block 用的是"对象复用"</strong>——CPU 端和 GPU 端的 <code>Block</code> 对象可能是同一个（<code>swap_in</code> 在新设备上注册同一物理块）。所以 swap 后要 <code>update(blocks)</code> 刷新 block table 里的物理 block id 引用，而且<strong>swap mapping 必须记录并传给 worker</strong>（<code>get_and_reset_swaps</code>），因为 KV cache 的物理地址变了，attention kernel 里用的 block id 也得跟着换。</p>
+
+<p>这也是为什么 <code>_swap_mapping</code> 累加了每一轮 swap 的结果—it 必须跨调度周期保持，下一次 kernel launch 时一起用。</p>
+
+<h2>⑥ 前缀缓存与两个 Tracker</h2>
+
+<p>前缀缓存（prefix caching）的核心是：<strong>两个相同 prefix 的请求，共享同一批物理 block</strong>。第一个请求 prefill 完，它的 prefix block 被标记为 <code>computed</code>；第二个相同 prefix 的请求进 arena 时直接复用这些 block，跳过 prefill。</p>
+
+<p>block manager 用两个 Tracker 管这件事：</p>
+<ul>
+<li><code>ComputedBlocksTracker</code>——哪些 block 已经算过（可以复用）</li>
+<li><code>LastAccessBlocksTracker</code>——哪些 block 最近被访问过（evictor 优先淘汰"冷"的）</li>
+</ul>
+
+<p>妙处在 <code>access_all_blocks_in_seq</code> 的注释：更新 block 的 last_accessed 时间不逐个调 <code>mark_blocks_as_accessed</code>（开销大），而是<strong>延迟到 free 时统一更新</strong>——因为只有 free 的 block 才进入 evictor 池，那时候时间戳才需要准。这是一种典型的"批量更新优于逐条更新"的性能套路。</p>
+
+<p>还有 <code>get_common_computed_block_ids</code>：注意它要求"所有 sequence 的 computed block 组成<strong>连续前缀</strong>"，因为 attention kernel 只支持跳过连续前缀的 cached block——这是一个"实现约束倒逼 API 设计"的例子。</p>
+
+<h2>⑦ NullBlock 彩蛋</h2>
+
+<p>文件末尾有个小巧思：<code>NullBlock</code>。sliding window 模型（如 Mistral）会丢弃太老的 KV cache，但不能真的把 block 释放掉——block 表的结构要保持。于是它拿一个普通 block 当代理（proxy），所有修改操作都 <code>raise ValueError("null block should not be modified")</code>。用 <code>isinstance(block, NullBlock)</code> 判断"这里曾经有 KV cache 的位置"。</p>
+
+<p>这是一个把"逻辑残留"具象化为对象的小设计，比在 block table 里塞 None 然后处处判空干净得多。</p>
+
+<h2>总结</h2>
+
+<p>block manager 的设计哲学：<strong>把内存管理从 attention 计算里剥离出来，只保留极窄的接口</strong>。调度器不需要知道 block 是怎么组织的，attention kernel 不需要知道 block 是共享还是私有。副作用是它对内核变化不敏感——GPU 上换 attention 内核，block 层一行不用改。</p>
+
+<p>这也解释了为什么后续 v0.7+ 的 BlockManagerV1（<code>block_manager.py</code> 拆成 <code>block_manager_v1</code> 和 <code>block_manager_v2</code>）能平滑演进：接口没变，策略换了。</p>
+
+<p>源码阅读链接：<a href="https://github.com/vllm-project/vllm/blob/v0.6.4/vllm/core/block_manager.py">block_manager.py</a> · <a href="https://github.com/vllm-project/vllm/blob/v0.6.4/vllm/core/block/cpu_gpu_block_allocator.py">cpu_gpu_block_allocator.py</a></p>
+</body>
+</html>
