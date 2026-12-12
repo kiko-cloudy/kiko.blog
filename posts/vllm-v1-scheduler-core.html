@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>读 vLLM（十一）：v1 Scheduler 的请求排队与 KV cache 分配</title>
+</head>
+<body>
+  <h1>读 vLLM（十一）：v1 Scheduler 的请求排队与 KV cache 分配</h1>
+  <p>2026-12-12 · 第一代（经典篇）里我读过 v0 的 <code>scheduler.py</code>（餐厅经理）。v1 重写时调度器拆成了一大堆小模块，这一讲读 v1 的两个核心：<code>vllm/v1/core/sched/request_queue.py</code>（264 行，请求排队）与 <code>vllm/v1/core/kv_cache_manager.py</code>（1035 行，KV cache 分配）。加起来的结论一句话：<b>调度策略可替换，内存管理三层拆分，准入控制有闸。</b></p>
+
+  <h2>一、request_queue.py：极简的请求队列</h2>
+  <p>整个文件就 4 个队列类，接口朴素到接近教科书：</p>
+  <pre><code>FCFSRequestQueue    # deque[Request]，先来先服务
+PriorityRequestQueue # heap[Request]，Request 自带 __lt__：(priority, arrival_time)
+TalliedRequestQueue  # 装饰器，统计排队开销（QueuedWorkloadTally）
+create_request_queue # 工厂：policy → 选实现 + 可选 tally 包装</code></pre>
+  <p>几个有意思的设计细节：</p>
+  <ul>
+    <li><b>抽象先于实现</b>：<code>RequestQueue</code> ABC 定好 add/pop/peek/prepend/remove，调度器代码只依赖抽象。FCFS 和 Priority 是两个实现，调度策略切换 = 换配置，不改调度循环。</li>
+    <li><b>Priority 的 prepend 是 no-op 语义</b>：注释明说"优先级队列没有队首概念"，prepend_requeq = add。这层坦诚很可爱：不硬造伪需求。</li>
+    <li><b>deque 的 remove 是 O(n)</b>，FCFS 队列的 <code>remove_request</code> 就老老实实扫描；<code>remove_requests</code> 先转 set 再过滤重建。接受小代价换取语义统一。</li>
+    <li><b>TalliedRequestQueue 是装饰器</b>：把计量逻辑包在队列外面，队列本身不知道 metrics 存在。</li>
+  </ul>
+
+  <h2>二、kv_cache_manager.py：v1 的 KV cache 分配管家</h2>
+  <h3>2.1 核心隔离：KVCacheBlocks</h3>
+  <p>调度器与 KVCacheManager 之间 <b>只通过 <code>KVCacheBlocks</code> 交互</b>：它是 manager 内部结构对 scheduler 的屏蔽层（docstring 原话 "the interface between Scheduler and KVCacheManager, to hide internal data structure from the Scheduler"）。内部是 <code>tuple[Sequence[KVCacheBlock], ...]</code>——外层是 kv_cache_group（可以有很多组），内层是该组的块。</p>
+  <p>一个绝妙的工程细节：<b>预构造的空块</b>。manager 里持久保存一个 <code>empty_kv_cache_blocks</code>，所有调用方通过 <code>create_kv_cache_blocks()</code> 获取空实例，避免热路径 GC 开销。注释直言"avoid GC overhead"。</p>
+
+  <h3>2.2 allocate_slots：五段式分配 + watermark 准入</h3>
+  <p>这是全文件最重的函数（200+ 行）。它处理一个请求从"排队"到"拿到 KV 块"的全流程，内存布局是五段：</p>
+  <pre><code>| &lt;comp&gt; | &lt;new_comp&gt; | &lt;ext_comp&gt; | &lt;new&gt; | &lt;lookahead&gt; |</code></pre>
+  <ul>
+    <li><b>comp</b>：已计算 token 对应的块（前缀缓存命中部分）</li>
+    <li><b>new_comp</b>：本步新查到的前缀缓存</li>
+    <li><b>ext_comp</b>：外部 connector（如 KV transfer）提供的远端缓存——v1 的新扩展点</li>
+    <li><b>new</b>：本步要新算的 token</li>
+    <li><b>lookahead</b>：投机解码的草稿 token</li>
+  </ul>
+  <p>分配分三段：<b>①先释放</b>滑窗外的多余块（即使本步不能调度也先释放，减少驱逐）→ <b>②处理前缀</b>（attach 命中的块）→ <b>③分配新块</b>。这三段分开是因为第①步与②③步失败时机不同，混在一起会导致状态不一致。</p>
+
+  <h3>2.3 准入控制：两段闸门</h3>
+  <p>内存不足时 v1 怎么办？<b>不是没有额度就拒绝，而是两段式的降级：</b></p>
+  <ol>
+    <li><b>watermark 闸门</b>：为"等待/preempted"类请求预留 <code>watermark_blocks</code>（默认 0，可配置比例）个空块——防止准入把内存榨干后频繁抢占。这比 v0 的"动态重算准入"更直观。</li>
+    <li><b>full_sequence_must_fit 闸门</b>：单 chunked-prefill 模式下检查整个序列是否放得下（防"只检查第一个 chunk"式的过度准入）。</li>
+    <li><b>reclaim_blocks 回调</b>：先尝试用注入的回收回调释放块（如 LRU 前缀块），不够再拒绝。<b>这是钩子模式：让外部（Scheduler）决定怎么回收，manager 不替调度器做决策。</b></li>
+  </ol>
+
+  <h3>2.4 前缀缓存：find 不是持有</h3>
+  <p><code>get_computed_blocks()</code> 查前缀缓存返回"可以用的块"，但注意 <code>get_num_cached_tokens()</code> 的注释：<b>"it takes no references, allocates no blocks"</b>——探查（不承诺）和持有（承诺）是两个函数。这避免了对未调度请求的缓存块被过早引用计数污染。</p>
+  <p>另一个细节：前缀缓存命中时要 <b>对最后一块做 CoW 拷贝</b>（copy-on-write），因为多个请求可能共享同一块，但后续写入会分裂出各自的版本。</p>
+
+  <h2>三、对比 v0：这只是"包租婆 v2"</h3>
+  <p>经典篇（v0 block_manager）的"包租婆"思路在 v1 完全没变——只是模块更清晰：</p>
+  <table>
+    <tr><th>维度</th><th>v0</th><th>v1</th></tr>
+    <tr><td>队列</td><td>dict[RequestStatus, RequestState]</td><td>RequestQueue 抽象 + FCFS/Priority 实现</td></tr>
+    <tr><td>内存</td><td>BlockManager 单类 25K</td><td>Coordinator + SingleTypeManager 分层，per-group 独立</td></tr>
+    <tr><td>准入</td><td>watermark 参数</td><td>watermark + full-fit + reclaim 回调三级</td></tr>
+    <tr><td>隔离</td><td>调度器直接碰 BlockAllocator</td><td>KVCacheBlocks 屏蔽层 + 预构造空块</td></tr>
+  </table>
+
+  <h2>四、动手验证 / 复用</h2>
+  <p>想自己体验"队列策略可换"：<code>create_request_queue(SchedulingPolicy.PRIORITY)</code> 一个工厂就切了全局调度策略。想体验三级准入：看 <code>watermark=0.5</code>（预留 50% 空块）时的调度行为对比。v1 的文档中 <code>full_sequence_must_fit</code> 是 chunked-prefill 的关键开关。</p>
+
+  <h2>五、小结</h2>
+  <p>v1 的 Scheduler 把 v0 的"一个大类"拆成了：<b>队列（策略可换）→ 探查（前缀缓存 find 不持引用）→ 分配（三段式五段布局）→ 准入（三闸门 + 回调）</b>。每一层都有明确的"什么时候失败、失败后什么不丢、不丢什么状态"的契约，比 v0 更适合读源码的人推演。</p>
+  <p>下一篇：<code>v1/core/sched/scheduler.py</code>（207KB 的正主）——preempt/resume、out-of-order、chunked prefill 调度如何串起上述接口。</p>
+
+  <p class="meta">← <a href="posts/vllm-block-manager.html">读 vLLM（十）：block_manager.py——KV cache 的"包租婆"</a></p>
+</body>
+</html>
